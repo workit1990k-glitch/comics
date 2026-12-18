@@ -15,79 +15,129 @@ jobs:
         run: |
           node -e '
           const API = "https://graphql.anilist.co";
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+
           const QUERY = `
-            query ($page: Int) {
-              Page(page: $page, perPage: 50) {
+            query ($page: Int, $perPage: Int, $idGreater: Int, $idLesser: Int) {
+              Page(page: $page, perPage: $perPage) {
                 pageInfo { hasNextPage }
-                media(type: MANGA, countryOfOrigin: "KR") {
+                media(
+                  type: MANGA
+                  countryOfOrigin: "KR"
+                  id_greater: $idGreater
+                  id_lesser: $idLesser
+                  sort: ID
+                ) {
+                  id
                   title { romaji english native }
                   description(asHtml: false)
                   status
                   genres
+                  averageScore
+                  popularity
                   coverImage { extraLarge large }
                 }
               }
             }
           `;
-          const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-          (async () => {
-            let all = [], page = 1, hasNext = true;
+          async function post(variables) {
+            let attempt = 0;
+            while (true) {
+              const res = await fetch(API, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ query: QUERY, variables })
+              });
 
-            while (hasNext) {
-              let attempt = 0, json;
-              while (true) {
-                const res = await fetch(API, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ query: QUERY, variables: { page } })
-                });
-
-                if (res.status === 429) {
-                  // Rate limited: wait and retry
-                  const retryAfter = parseInt(res.headers.get("Retry-After") || "60", 10);
-                  console.log(`429 on page ${page}, waiting ${retryAfter}s`);
-                  await sleep(retryAfter * 1000);
-                  attempt++;
-                  continue;
-                }
-
-                if (!res.ok) {
-                  throw new Error(`HTTP ${res.status} on page ${page}`);
-                }
-
-                json = await res.json();
-                if (json.errors) {
-                  throw new Error(json.errors.map(e => e.message).join("; "));
-                }
-                break;
+              if (res.status === 429) {
+                const retryAfter = parseInt(res.headers.get("Retry-After") || "60", 10);
+                console.log(`429, waiting ${retryAfter}s`);
+                await sleep(retryAfter * 1000);
+                continue;
               }
 
-              const pageData = json.data.Page;
+              if (res.status === 400) {
+                // Deep page cap hit; caller should split the id range
+                return { tooDeep: true };
+              }
+
+              if (!res.ok) {
+                throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+              }
+
+              const json = await res.json();
+              if (json.errors) {
+                throw new Error(json.errors.map(e => e.message).join("; "));
+              }
+              return json.data.Page;
+            }
+          }
+
+          // Fetch a single id range, splitting if it hits the deep-page cap
+          async function fetchRange(idGreater, idLesser, out) {
+            const perPage = 50;
+            let page = 1;
+
+            while (true) {
+              const pageData = await post({
+                page,
+                perPage,
+                idGreater,
+                idLesser
+              });
+
+              if (pageData.tooDeep) {
+                // Split the id range in half and recurse
+                const mid = Math.floor((idGreater + idLesser) / 2);
+                if (mid <= idGreater || mid >= idLesser) {
+                  console.log(`Range [${idGreater}, ${idLesser}] too small to split, stopping`);
+                  return;
+                }
+                console.log(`Page ${page} too deep in [${idGreater}, ${idLesser}], splitting at ${mid}`);
+                await fetchRange(idGreater, mid, out);
+                await fetchRange(mid, idLesser, out);
+                return;
+              }
 
               for (const m of pageData.media) {
-                all.push({
+                out.push({
                   link: `https://anilist.co/manga/${m.id}`,
                   title: m.title.english || m.title.romaji || m.title.native || null,
                   description: m.description || null,
                   status: m.status,
                   genres: m.genres || [],
+                  averageScore: m.averageScore ?? null,
+                  popularity: m.popularity ?? null,
                   cover: (m.coverImage && (m.coverImage.extraLarge || m.coverImage.large)) || null
                 });
               }
 
-              hasNext = pageData.pageInfo.hasNextPage;
+              if (!pageData.pageInfo.hasNextPage) break;
               page++;
 
-              // 30 req/min => 2s between requests is safe
-              await sleep(2000);
+              await sleep(2000); // ~30 req/min
             }
+          }
+
+          (async () => {
+            const all = [];
+            // Start with the full id range; split automatically when needed
+            await fetchRange(0, 1000000, all);
+
+            // Deduplicate by link in case splitting overlaps
+            const seen = new Set();
+            const deduped = all.filter(x => {
+              if (seen.has(x.link)) return false;
+              seen.add(x.link);
+              return true;
+            });
 
             require("fs").writeFileSync(
               "korean-manhwa.json",
-              JSON.stringify(all, null, 2)
+              JSON.stringify(deduped, null, 2)
             );
-            console.log("Total:", all.length);
+            console.log("Total:", deduped.length);
           })();
           '
 
