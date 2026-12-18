@@ -16,17 +16,14 @@ jobs:
           node -e '
           const API = "https://graphql.anilist.co";
           const sleep = ms => new Promise(r => setTimeout(r, ms));
-          const MAX_SPLIT_DEPTH = 12;
 
           const QUERY = `
-            query ($page: Int, $perPage: Int, $idGreater: Int, $idLesser: Int) {
+            query ($page: Int, $perPage: Int) {
               Page(page: $page, perPage: $perPage) {
                 pageInfo { hasNextPage }
                 media(
                   type: MANGA
                   countryOfOrigin: "KR"
-                  id_greater: $idGreater
-                  id_lesser: $idLesser
                   sort: ID
                 ) {
                   id
@@ -41,17 +38,12 @@ jobs:
                   startDate { year month day }
                   endDate { year month day }
                   coverImage { extraLarge large color }
-                  relations {
+                  staff {
                     edges {
-                      id
-                      relationType
+                      role
                       node {
                         id
-                        title { romaji english native }
-                        type
-                        format
-                        status
-                        coverImage { large color }
+                        name { full native }
                       }
                     }
                   }
@@ -76,22 +68,6 @@ jobs:
               }
 
               const bodyText = await res.text();
-
-              if (res.status === 400) {
-                let parsed = null;
-                try { parsed = JSON.parse(bodyText); } catch {}
-
-                if (parsed && Array.isArray(parsed.errors)) {
-                  const msgs = parsed.errors.map(e => e.message).join("; ");
-                  // Treat as deep-page only if the error explicitly mentions page/offset
-                  if (/page|offset/i.test(msgs) && /(out of|exceed|too|limit|invalid)/i.test(msgs)) {
-                    console.log(`Deep-page 400: ${msgs}`);
-                    return { tooDeep: true };
-                  }
-                  throw new Error(`GraphQL error: ${msgs}`);
-                }
-                throw new Error(`HTTP 400 (unparseable): ${bodyText.slice(0, 500)}`);
-              }
 
               if (!res.ok) {
                 throw new Error(`HTTP ${res.status}: ${bodyText.slice(0, 500)}`);
@@ -128,97 +104,40 @@ jobs:
                 large: (m.coverImage && m.coverImage.large) || null,
                 color: (m.coverImage && m.coverImage.color) || null
               },
-              relations: (m.relations && m.relations.edges)
-                ? m.relations.edges.map(e => ({
-                    id: e.id,
-                    relationType: e.relationType,
-                    node: e.node ? {
-                      id: e.node.id,
-                      title: {
-                        romaji: e.node.title.romaji || null,
-                        english: e.node.title.english || null,
-                        native: e.node.title.native || null
-                      },
-                      type: e.node.type,
-                      format: e.node.format,
-                      status: e.node.status,
-                      coverImage: e.node.coverImage ? {
-                        large: e.node.coverImage.large || null,
-                        color: e.node.coverImage.color || null
-                      } : null
-                    } : null
+              staff: (m.staff && m.staff.edges)
+                ? m.staff.edges.map(e => ({
+                    role: e.role,
+                    name: e.node && e.node.name
+                      ? (e.node.name.full || e.node.name.native || null)
+                      : null
                   }))
                 : []
             };
           }
 
-          async function fetchRange(idGreater, idLesser, out, depth) {
-            if (depth > MAX_SPLIT_DEPTH) {
-              console.log(`Max split depth reached for [${idGreater}, ${idLesser}], stopping`);
-              return;
-            }
-
-            const perPage = 50;
+          (async () => {
+            const all = [];
             let page = 1;
+            let hasNext = true;
 
-            while (true) {
-              const pageData = await post({ page, perPage, idGreater, idLesser });
-
-              if (pageData.tooDeep) {
-                const mid = Math.floor((idGreater + idLesser) / 2);
-                if (mid <= idGreater || mid >= idLesser) {
-                  console.log(`Range [${idGreater}, ${idLesser}] too small to split, stopping`);
-                  return;
-                }
-                console.log(`Page ${page} too deep in [${idGreater}, ${idLesser}], splitting at ${mid}`);
-                await fetchRange(idGreater, mid, out, depth + 1);
-                await fetchRange(mid, idLesser, out, depth + 1);
-                return;
-              }
+            while (hasNext) {
+              console.log(`Fetching page ${page}...`);
+              const pageData = await post({ page, perPage: 50 });
 
               for (const m of pageData.media) {
-                out.push(mapMedia(m));
+                all.push(mapMedia(m));
               }
 
-              if (!pageData.pageInfo.hasNextPage) break;
+              hasNext = pageData.pageInfo.hasNextPage;
               page++;
               await sleep(2000);
             }
-          }
-
-          (async () => {
-            // 1. Validate the query with a single tiny request
-            try {
-              const test = await post({ page: 1, perPage: 1, idGreater: 0, idLesser: 1000000 });
-              if (test.tooDeep) {
-                throw new Error("Validation request itself hit deep-page — query or range is wrong");
-              }
-              console.log("Query valid. Sample media count:", test.media.length);
-              if (test.media.length > 0) {
-                console.log("Sample entry:", JSON.stringify(mapMedia(test.media[0]), null, 2));
-              }
-            } catch (e) {
-              console.error("Query validation failed:", e.message);
-              process.exit(1);
-            }
-
-            // 2. Fetch all
-            const all = [];
-            await fetchRange(0, 1000000, all, 0);
-
-            // 3. Deduplicate by id
-            const seen = new Set();
-            const deduped = all.filter(x => {
-              if (seen.has(x.id)) return false;
-              seen.add(x.id);
-              return true;
-            });
 
             require("fs").writeFileSync(
               "korean-manhwa.json",
-              JSON.stringify(deduped, null, 2)
+              JSON.stringify(all, null, 2)
             );
-            console.log("Total:", deduped.length);
+            console.log("Total:", all.length);
           })();
           '
 
