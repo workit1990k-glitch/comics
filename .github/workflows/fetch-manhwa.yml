@@ -1,0 +1,100 @@
+name: Fetch Korean Manhwa from AniList
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 0 * * 0'
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch all Korean manhwa
+        run: |
+          node -e '
+          const API = "https://graphql.anilist.co";
+          const QUERY = `
+            query ($page: Int) {
+              Page(page: $page, perPage: 50) {
+                pageInfo { hasNextPage }
+                media(type: MANGA, countryOfOrigin: "KR") {
+                  title { romaji english native }
+                  description(asHtml: false)
+                  status
+                  genres
+                  coverImage { extraLarge large }
+                }
+              }
+            }
+          `;
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+          (async () => {
+            let all = [], page = 1, hasNext = true;
+
+            while (hasNext) {
+              let attempt = 0, json;
+              while (true) {
+                const res = await fetch(API, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ query: QUERY, variables: { page } })
+                });
+
+                if (res.status === 429) {
+                  // Rate limited: wait and retry
+                  const retryAfter = parseInt(res.headers.get("Retry-After") || "60", 10);
+                  console.log(`429 on page ${page}, waiting ${retryAfter}s`);
+                  await sleep(retryAfter * 1000);
+                  attempt++;
+                  continue;
+                }
+
+                if (!res.ok) {
+                  throw new Error(`HTTP ${res.status} on page ${page}`);
+                }
+
+                json = await res.json();
+                if (json.errors) {
+                  throw new Error(json.errors.map(e => e.message).join("; "));
+                }
+                break;
+              }
+
+              const pageData = json.data.Page;
+
+              for (const m of pageData.media) {
+                all.push({
+                  link: `https://anilist.co/manga/${m.id}`,
+                  title: m.title.english || m.title.romaji || m.title.native || null,
+                  description: m.description || null,
+                  status: m.status,
+                  genres: m.genres || [],
+                  cover: (m.coverImage && (m.coverImage.extraLarge || m.coverImage.large)) || null
+                });
+              }
+
+              hasNext = pageData.pageInfo.hasNextPage;
+              page++;
+
+              // 30 req/min => 2s between requests is safe
+              await sleep(2000);
+            }
+
+            require("fs").writeFileSync(
+              "korean-manhwa.json",
+              JSON.stringify(all, null, 2)
+            );
+            console.log("Total:", all.length);
+          })();
+          '
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add korean-manhwa.json
+          git commit -m "Update Korean manhwa data" || exit 0
+          git push
