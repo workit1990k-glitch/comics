@@ -16,6 +16,7 @@ jobs:
           node -e '
           const API = "https://graphql.anilist.co";
           const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const MAX_SPLIT_DEPTH = 12;
 
           const QUERY = `
             query ($page: Int, $perPage: Int, $idGreater: Int, $idLesser: Int) {
@@ -35,14 +36,31 @@ jobs:
                   genres
                   averageScore
                   popularity
-                  coverImage { extraLarge large }
+                  isAdult
+                  synonyms
+                  startDate { year month day }
+                  endDate { year month day }
+                  coverImage { extraLarge large color }
+                  relations {
+                    edges {
+                      id
+                      relationType
+                      node {
+                        id
+                        title { romaji english native }
+                        type
+                        format
+                        status
+                        coverImage { large color }
+                      }
+                    }
+                  }
                 }
               }
             }
           `;
 
           async function post(variables) {
-            let attempt = 0;
             while (true) {
               const res = await fetch(API, {
                 method: "POST",
@@ -57,16 +75,29 @@ jobs:
                 continue;
               }
 
+              const bodyText = await res.text();
+
               if (res.status === 400) {
-                // Deep page cap hit; caller should split the id range
-                return { tooDeep: true };
+                let parsed = null;
+                try { parsed = JSON.parse(bodyText); } catch {}
+
+                if (parsed && Array.isArray(parsed.errors)) {
+                  const msgs = parsed.errors.map(e => e.message).join("; ");
+                  // Treat as deep-page only if the error explicitly mentions page/offset
+                  if (/page|offset/i.test(msgs) && /(out of|exceed|too|limit|invalid)/i.test(msgs)) {
+                    console.log(`Deep-page 400: ${msgs}`);
+                    return { tooDeep: true };
+                  }
+                  throw new Error(`GraphQL error: ${msgs}`);
+                }
+                throw new Error(`HTTP 400 (unparseable): ${bodyText.slice(0, 500)}`);
               }
 
               if (!res.ok) {
-                throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+                throw new Error(`HTTP ${res.status}: ${bodyText.slice(0, 500)}`);
               }
 
-              const json = await res.json();
+              const json = JSON.parse(bodyText);
               if (json.errors) {
                 throw new Error(json.errors.map(e => e.message).join("; "));
               }
@@ -74,62 +105,112 @@ jobs:
             }
           }
 
-          // Fetch a single id range, splitting if it hits the deep-page cap
-          async function fetchRange(idGreater, idLesser, out) {
+          function mapMedia(m) {
+            return {
+              link: `https://anilist.co/manga/${m.id}`,
+              id: m.id,
+              title: {
+                romaji: m.title.romaji || null,
+                english: m.title.english || null,
+                native: m.title.native || null
+              },
+              description: m.description || null,
+              status: m.status,
+              genres: m.genres || [],
+              averageScore: m.averageScore ?? null,
+              popularity: m.popularity ?? null,
+              isAdult: m.isAdult ?? null,
+              synonyms: m.synonyms || [],
+              startDate: m.startDate || null,
+              endDate: m.endDate || null,
+              cover: {
+                extraLarge: (m.coverImage && m.coverImage.extraLarge) || null,
+                large: (m.coverImage && m.coverImage.large) || null,
+                color: (m.coverImage && m.coverImage.color) || null
+              },
+              relations: (m.relations && m.relations.edges)
+                ? m.relations.edges.map(e => ({
+                    id: e.id,
+                    relationType: e.relationType,
+                    node: e.node ? {
+                      id: e.node.id,
+                      title: {
+                        romaji: e.node.title.romaji || null,
+                        english: e.node.title.english || null,
+                        native: e.node.title.native || null
+                      },
+                      type: e.node.type,
+                      format: e.node.format,
+                      status: e.node.status,
+                      coverImage: e.node.coverImage ? {
+                        large: e.node.coverImage.large || null,
+                        color: e.node.coverImage.color || null
+                      } : null
+                    } : null
+                  }))
+                : []
+            };
+          }
+
+          async function fetchRange(idGreater, idLesser, out, depth) {
+            if (depth > MAX_SPLIT_DEPTH) {
+              console.log(`Max split depth reached for [${idGreater}, ${idLesser}], stopping`);
+              return;
+            }
+
             const perPage = 50;
             let page = 1;
 
             while (true) {
-              const pageData = await post({
-                page,
-                perPage,
-                idGreater,
-                idLesser
-              });
+              const pageData = await post({ page, perPage, idGreater, idLesser });
 
               if (pageData.tooDeep) {
-                // Split the id range in half and recurse
                 const mid = Math.floor((idGreater + idLesser) / 2);
                 if (mid <= idGreater || mid >= idLesser) {
                   console.log(`Range [${idGreater}, ${idLesser}] too small to split, stopping`);
                   return;
                 }
                 console.log(`Page ${page} too deep in [${idGreater}, ${idLesser}], splitting at ${mid}`);
-                await fetchRange(idGreater, mid, out);
-                await fetchRange(mid, idLesser, out);
+                await fetchRange(idGreater, mid, out, depth + 1);
+                await fetchRange(mid, idLesser, out, depth + 1);
                 return;
               }
 
               for (const m of pageData.media) {
-                out.push({
-                  link: `https://anilist.co/manga/${m.id}`,
-                  title: m.title.english || m.title.romaji || m.title.native || null,
-                  description: m.description || null,
-                  status: m.status,
-                  genres: m.genres || [],
-                  averageScore: m.averageScore ?? null,
-                  popularity: m.popularity ?? null,
-                  cover: (m.coverImage && (m.coverImage.extraLarge || m.coverImage.large)) || null
-                });
+                out.push(mapMedia(m));
               }
 
               if (!pageData.pageInfo.hasNextPage) break;
               page++;
-
-              await sleep(2000); // ~30 req/min
+              await sleep(2000);
             }
           }
 
           (async () => {
-            const all = [];
-            // Start with the full id range; split automatically when needed
-            await fetchRange(0, 1000000, all);
+            // 1. Validate the query with a single tiny request
+            try {
+              const test = await post({ page: 1, perPage: 1, idGreater: 0, idLesser: 1000000 });
+              if (test.tooDeep) {
+                throw new Error("Validation request itself hit deep-page — query or range is wrong");
+              }
+              console.log("Query valid. Sample media count:", test.media.length);
+              if (test.media.length > 0) {
+                console.log("Sample entry:", JSON.stringify(mapMedia(test.media[0]), null, 2));
+              }
+            } catch (e) {
+              console.error("Query validation failed:", e.message);
+              process.exit(1);
+            }
 
-            // Deduplicate by link in case splitting overlaps
+            // 2. Fetch all
+            const all = [];
+            await fetchRange(0, 1000000, all, 0);
+
+            // 3. Deduplicate by id
             const seen = new Set();
             const deduped = all.filter(x => {
-              if (seen.has(x.link)) return false;
-              seen.add(x.link);
+              if (seen.has(x.id)) return false;
+              seen.add(x.id);
               return true;
             });
 
