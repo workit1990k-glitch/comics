@@ -6,7 +6,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-const DATA_DIR      = process.env.DATA_DIR || 'comics/data';
+const DATA_DIR      = process.env.DATA_DIR || 'data';
 const OUT_DIR       = 'public/data';
 const INDEX_PAGE_SIZE = 2000;   // entries per index page (small, fast to fetch)
 const SHARD_SIZE      = 60;     // full items per detail shard
