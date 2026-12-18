@@ -1,25 +1,46 @@
-// fetch-anilist-manga.js
+// fetch-anilist-media.js
 const fs = require('fs');
 const { default: fetch } = require('node-fetch');
 
-// Year range: 1970 to 2026 inclusive
-const START_YEAR = 1970;
-const END_YEAR = 2026;
+// CLI: node manga.js <country> <startYear> <endYear> <mediaType>
+// e.g.  node manga.js KR 2026 2026 ANIME
+const COUNTRY = (process.argv[2] || 'KR').toUpperCase();
+const START_YEAR = parseInt(process.argv[3], 10) || 1970;
+const END_YEAR   = parseInt(process.argv[4], 10) || 2026;
+const MEDIA_TYPE = (process.argv[5] || 'MANGA').toUpperCase();
+
+const VALID_COUNTRIES = ['KR', 'JP', 'CN', 'TW'];
+const VALID_TYPES = ['ANIME', 'MANGA'];
+
+if (!VALID_COUNTRIES.includes(COUNTRY)) {
+    console.error(`Invalid country "${COUNTRY}". Use one of: ${VALID_COUNTRIES.join(', ')}`);
+    process.exit(1);
+}
+if (isNaN(START_YEAR) || isNaN(END_YEAR) || START_YEAR < 1970 || END_YEAR > 2026 || END_YEAR < START_YEAR) {
+    console.error('Invalid year range. Usage: node manga.js <KR|JP|CN|TW> [startYear] [endYear] [ANIME|MANGA]');
+    console.error('Example: node manga.js KR 1970 2026 ANIME');
+    process.exit(1);
+}
+if (!VALID_TYPES.includes(MEDIA_TYPE)) {
+    console.error(`Invalid media type "${MEDIA_TYPE}". Use ANIME or MANGA.`);
+    process.exit(1);
+}
+
 const perPage = 50;
-const outputFile = `data/manga-kr-${START_YEAR}-${END_YEAR}.json`;
+const outputFile = `data/${MEDIA_TYPE.toLowerCase()}-${COUNTRY.toLowerCase()}-${START_YEAR}-${END_YEAR}.json`;
 
 async function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function fetchMangaByYear(page, dateGreater, dateLesser) {
+async function fetchMediaByYear(page, dateGreater, dateLesser) {
     const query = `
-        query ($page: Int, $perPage: Int, $dateGreater: FuzzyDateInt, $dateLesser: FuzzyDateInt) {
+        query ($page: Int, $perPage: Int, $country: CountryCode, $type: MediaType, $dateGreater: FuzzyDateInt, $dateLesser: FuzzyDateInt) {
           Page(page: $page, perPage: $perPage) {
             pageInfo { hasNextPage }
             media(
-              type: MANGA
-              countryOfOrigin: "KR"
+              type: $type
+              countryOfOrigin: $country
               startDate_greater: $dateGreater
               startDate_lesser: $dateLesser
               sort: ID
@@ -42,6 +63,17 @@ async function fetchMangaByYear(page, dateGreater, dateLesser) {
                   node { id name { full native } }
                 }
               }
+              studios {
+                edges {
+                  isMain
+                  node { id name }
+                }
+              }
+              episodes
+              duration
+              format
+              chapters
+              volumes
             }
           }
         }
@@ -50,6 +82,8 @@ async function fetchMangaByYear(page, dateGreater, dateLesser) {
     const variables = {
         page: page,
         perPage: perPage,
+        country: COUNTRY,
+        type: MEDIA_TYPE,
         dateGreater: dateGreater,
         dateLesser: dateLesser
     };
@@ -80,7 +114,6 @@ async function fetchMangaByYear(page, dateGreater, dateLesser) {
 }
 
 async function main() {
-    // Ensure data directory exists
     if (!fs.existsSync('data')) {
         fs.mkdirSync('data', { recursive: true });
     }
@@ -88,11 +121,16 @@ async function main() {
     let allData = [];
     let failedSegments = [];
 
+    console.log(`Media type: ${MEDIA_TYPE}`);
+    console.log(`Country: ${COUNTRY}`);
+    console.log(`Year range: ${START_YEAR}-${END_YEAR}`);
+    console.log(`Output: ${outputFile}`);
+
     for (let year = START_YEAR; year <= END_YEAR; year++) {
         const dateGreater = year * 10000;        // e.g. 20200000
         const dateLesser = (year + 1) * 10000;   // e.g. 20210000
 
-        console.log(`\n=== Fetching year ${year} (${dateGreater} - ${dateLesser}) ===`);
+        console.log(`\n=== Fetching ${COUNTRY} ${MEDIA_TYPE} year ${year} (${dateGreater} - ${dateLesser}) ===`);
 
         let page = 1;
         let hasNext = true;
@@ -102,7 +140,7 @@ async function main() {
             console.log(`  Year ${year}, page ${page}...`);
 
             try {
-                const result = await fetchMangaByYear(page, dateGreater, dateLesser);
+                const result = await fetchMediaByYear(page, dateGreater, dateLesser);
 
                 if (!result.media || result.media.length === 0) {
                     console.log(`  Year ${year} page ${page} returned 0 items, stopping year.`);
@@ -122,16 +160,14 @@ async function main() {
             } catch (error) {
                 console.error(`  FAILED year ${year} page ${page}: ${error.message}`);
                 failedSegments.push(`${year}-page${page}`);
-                break; // Move to next year on error
+                break;
             }
         }
 
-        // Extra pause between years to keep the sliding window healthy
         console.log(`  Year ${year} complete: ${yearTotal} items. Pausing 5s...`);
         await sleep(5000);
     }
 
-    // Save results
     fs.writeFileSync(outputFile, JSON.stringify(allData, null, 2));
     console.log(`\nData saved to ${outputFile}`);
     console.log(`Total items fetched: ${allData.length}`);
