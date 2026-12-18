@@ -27,7 +27,7 @@ jobs:
       - name: Build index + shards
         run: node scripts/build-index.mjs
         env:
-          DATA_DIR: comics/data
+          DATA_DIR: data
 
       - name: Show output size
         run: du -sh public/data || true
