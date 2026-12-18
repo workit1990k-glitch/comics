@@ -1,16 +1,8 @@
-name: Fetch Media
+name: Fetch Manga
 
 on:
   workflow_dispatch:
     inputs:
-      media_type:
-        description: 'Media type'
-        required: true
-        type: choice
-        default: 'MANGA'
-        options:
-          - MANGA
-          - ANIME
       country:
         description: 'Country of origin'
         required: true
@@ -33,10 +25,8 @@ on:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-
     permissions:
       contents: write
-
     steps:
     - name: Checkout repository
       uses: actions/checkout@v3
@@ -51,18 +41,16 @@ jobs:
     - name: Install dependencies
       run: npm install node-fetch@2
 
-    - name: Fetch AniList data
-      run: node script/manga.js ${{ github.event.inputs.country }} ${{ github.event.inputs.start_year }} ${{ github.event.inputs.end_year }} ${{ github.event.inputs.media_type }}
+    - name: Fetch AniList manga
+      run: node script/manga.js ${{ github.event.inputs.country }} ${{ github.event.inputs.start_year }} ${{ github.event.inputs.end_year }}
 
     - name: Commit and push changes
       run: |
         git config --global user.name "GitHub Actions"
         git config --global user.email "actions@github.com"
-
-        git add data/*.json
+        git add data/manga-*.json
         git status
-        git diff-index --quiet HEAD || git commit -m "Update AniList ${{ github.event.inputs.media_type }} ${{ github.event.inputs.country }} data ${{ github.event.inputs.start_year }}-${{ github.event.inputs.end_year }}"
+        git diff-index --quiet HEAD || git commit -m "Update AniList MANGA ${{ github.event.inputs.country }} data ${{ github.event.inputs.start_year }}-${{ github.event.inputs.end_year }}"
         git pull --rebase
         git push
-
         echo "Changes pushed successfully"
