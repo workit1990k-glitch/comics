@@ -18,12 +18,14 @@ jobs:
           const sleep = ms => new Promise(r => setTimeout(r, ms));
 
           const QUERY = `
-            query ($page: Int, $perPage: Int) {
+            query ($page: Int, $perPage: Int, $dateGreater: FuzzyDateInt, $dateLesser: FuzzyDateInt) {
               Page(page: $page, perPage: $perPage) {
                 pageInfo { hasNextPage }
                 media(
                   type: MANGA
                   countryOfOrigin: "KR"
+                  startDate_greater: $dateGreater
+                  startDate_lesser: $dateLesser
                   sort: ID
                 ) {
                   id
@@ -41,10 +43,7 @@ jobs:
                   staff {
                     edges {
                       role
-                      node {
-                        id
-                        name { full native }
-                      }
+                      node { id name { full native } }
                     }
                   }
                 }
@@ -68,7 +67,6 @@ jobs:
               }
 
               const bodyText = await res.text();
-
               if (!res.ok) {
                 throw new Error(`HTTP ${res.status}: ${bodyText.slice(0, 500)}`);
               }
@@ -115,29 +113,54 @@ jobs:
             };
           }
 
-          (async () => {
-            const all = [];
+          async function fetchRange(dateGreater, dateLesser, out) {
             let page = 1;
             let hasNext = true;
 
             while (hasNext) {
-              console.log(`Fetching page ${page}...`);
-              const pageData = await post({ page, perPage: 50 });
+              console.log(`Fetching [${dateGreater}, ${dateLesser}] page ${page}...`);
+              const pageData = await post({
+                page,
+                perPage: 50,
+                dateGreater,
+                dateLesser
+              });
 
               for (const m of pageData.media) {
-                all.push(mapMedia(m));
+                out.push(mapMedia(m));
               }
 
               hasNext = pageData.pageInfo.hasNextPage;
               page++;
               await sleep(2000);
             }
+          }
+
+          (async () => {
+            const all = [];
+            // Partition by year: 1900-2000, 2001-2005, 2006-2010, ... 2026-2030
+            const ranges = [[19000000, 20000000]];
+            for (let y = 2000; y < 2030; y += 5) {
+              ranges.push([y * 10000, (y + 5) * 10000]);
+            }
+
+            for (const [g, l] of ranges) {
+              await fetchRange(g, l, all);
+            }
+
+            // Deduplicate by id
+            const seen = new Set();
+            const deduped = all.filter(x => {
+              if (seen.has(x.id)) return false;
+              seen.add(x.id);
+              return true;
+            });
 
             require("fs").writeFileSync(
               "korean-manhwa.json",
-              JSON.stringify(all, null, 2)
+              JSON.stringify(deduped, null, 2)
             );
-            console.log("Total:", all.length);
+            console.log("Total:", deduped.length);
           })();
           '
 
